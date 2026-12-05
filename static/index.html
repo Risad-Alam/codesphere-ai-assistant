@@ -48,6 +48,30 @@
       color: #ff8568;
       font-size: 13px;
     }
+    .notice {
+      margin-top: 20px;
+      padding: 14px 16px;
+      background: rgba(227, 77, 48, 0.1);
+      border: 1px solid #e34d30;
+      border-left: 4px solid #e34d30;
+      border-radius: 10px;
+      color: #f5f7fb;
+      font-size: 14px;
+      line-height: 1.55;
+    }
+    .notice strong {
+      color: #ff8568;
+      display: block;
+      margin-bottom: 6px;
+    }
+    .notice ul {
+      margin: 0;
+      padding-left: 18px;
+      color: #b6c4d4;
+    }
+    .notice li {
+      margin-bottom: 4px;
+    }
   </style>
 </head>
 <body>
@@ -57,8 +81,16 @@
       Click the floating CodeSphere bot icon in the bottom-right corner to chat with the
       <strong>CodeSphere Assistant</strong> and switch between NVIDIA Nemotron, Google Gemini and Ollama.
     </p>
+    <div class="notice">
+      <strong>Notice</strong>
+      <ul>
+        <li>Please keep the chat respectful — abusive language is automatically blocked.</li>
+        <li>You can switch models anytime using the selector box on the left of the Send button.</li>
+        <li>Rate limit is 20 messages per minute; the first response on a cold server may take a few seconds.</li>
+        <li>There some issue in Deepseek , Qwen , Ollama so ignore those models .</li>
+      </ul>
+    </div>
   </div>
-
   <script src="/static/widget.js?v=14"></script>
 </body>
 </html>
