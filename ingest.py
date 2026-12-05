@@ -13,6 +13,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -110,9 +111,18 @@ def split_documents(
     return splitter.split_documents(documents)
 
 
+_PLACEHOLDER_PREFIXES = ("nvapi-your-", "your-google-", "sk-or-your-")
+
+
+def _has_valid_key(env_var: str) -> bool:
+    """Return True if ``env_var`` is set to a non-empty, non-placeholder value."""
+    val = os.getenv(env_var, "").strip()
+    return bool(val) and not val.startswith(_PLACEHOLDER_PREFIXES)
+
+
 def _resolve_embeddings() -> tuple[Embeddings, dict[str, str]]:
     """Select a working embedding model (NVIDIA NIM, falling back to Gemini)."""
-    if os.getenv("NVIDIA_API_KEY"):
+    if _has_valid_key("NVIDIA_API_KEY"):
         try:
             nvidia_emb = NVIDIAEmbeddings(model=NVIDIA_EMBEDDING_MODEL)
             nvidia_emb.embed_query("healthcheck")
@@ -124,13 +134,13 @@ def _resolve_embeddings() -> tuple[Embeddings, dict[str, str]]:
                 str(exc).splitlines()[0],
             )
 
-    if os.getenv("GOOGLE_API_KEY"):
+    if _has_valid_key("GOOGLE_API_KEY"):
         gemini_emb = GoogleGenerativeAIEmbeddings(model=GEMINI_EMBEDDING_MODEL)
         gemini_emb.embed_query("healthcheck")
         return gemini_emb, {"provider": "gemini", "model": GEMINI_EMBEDDING_MODEL}
 
     raise EnvironmentError(
-        "No working embedding provider available. Set NVIDIA_API_KEY or GOOGLE_API_KEY in .env."
+        "No working embedding provider available. Set a valid NVIDIA_API_KEY or GOOGLE_API_KEY in .env."
     )
 
 
@@ -151,9 +161,9 @@ def ingest(
     """
     load_dotenv()
 
-    if not os.getenv("NVIDIA_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
+    if not _has_valid_key("NVIDIA_API_KEY") and not _has_valid_key("GOOGLE_API_KEY"):
         raise EnvironmentError(
-            "Neither NVIDIA_API_KEY nor GOOGLE_API_KEY is set. Configure .env first."
+            "Neither NVIDIA_API_KEY nor GOOGLE_API_KEY is set to a valid key. Configure .env first."
         )
 
     documents = load_documents(docs_dir)
@@ -177,19 +187,37 @@ def ingest(
     embeddings, emb_meta = _resolve_embeddings()
     logger.info("Using %s embeddings (%s).", emb_meta["provider"], emb_meta["model"])
 
-    # Recreate the vector store directory so re-running ingest.py stays idempotent.
-    if chroma_dir.exists():
-        logger.info("Clearing existing Chroma store at '%s'.", chroma_dir.resolve())
-        shutil.rmtree(chroma_dir)
+    # Build into a sibling temporary directory first so an error never destroys
+    # an existing vector store, then swap atomically.
+    chroma_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{chroma_dir.name}.tmp-", dir=chroma_dir.parent))
+    backup_dir: Path | None = None
+    try:
+        Chroma.from_documents(
+            documents=chunks,
+            embedding=embeddings,
+            persist_directory=str(tmp_dir),
+            collection_name=collection_name,
+        )
+        (tmp_dir / EMBEDDING_META_FILE).write_text(json.dumps(emb_meta), encoding="utf-8")
 
-    Chroma.from_documents(
-        documents=chunks,
-        embedding=embeddings,
-        persist_directory=str(chroma_dir),
-        collection_name=collection_name,
-    )
+        if chroma_dir.exists():
+            backup_path = Path(
+                tempfile.mkdtemp(prefix=f".{chroma_dir.name}.bak-", dir=chroma_dir.parent)
+            )
+            backup_path.rmdir()
+            os.replace(chroma_dir, backup_path)
+            backup_dir = backup_path
 
-    (chroma_dir / EMBEDDING_META_FILE).write_text(json.dumps(emb_meta), encoding="utf-8")
+        os.replace(tmp_dir, chroma_dir)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not chroma_dir.exists():
+            os.replace(backup_dir, chroma_dir)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    else:
+        if backup_dir is not None:
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
     logger.info(
         "Successfully persisted %d chunk(s) to '%s' (collection='%s').",

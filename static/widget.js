@@ -19,16 +19,33 @@
   const STORAGE_THEME_KEY = "coding_club_assistant_theme";
   const STORAGE_LAUNCHER_POS_KEY = "coding_club_assistant_launcher_pos";
 
+  let pendingSessionPromise = null;
+
   async function ensureSessionId(forceNew = false) {
     let id = forceNew ? null : localStorage.getItem(STORAGE_SESSION_KEY);
     if (!id || !id.includes(".")) {
-      const res = await fetch(`${API_BASE}/session`, { method: "POST" });
-      if (!res.ok) {
-        throw new Error(`Failed to initialize session (HTTP ${res.status})`);
+      if (!forceNew && pendingSessionPromise) {
+        return pendingSessionPromise;
       }
-      const data = await res.json();
-      id = data.session_id;
-      localStorage.setItem(STORAGE_SESSION_KEY, id);
+      const fetchSession = (async () => {
+        const res = await fetch(`${API_BASE}/session`, { method: "POST" });
+        if (!res.ok) {
+          throw new Error(`Failed to initialize session (HTTP ${res.status})`);
+        }
+        const data = await res.json();
+        if (!data || typeof data.session_id !== "string" || !data.session_id) {
+          throw new Error("Invalid session response: missing session_id");
+        }
+        localStorage.setItem(STORAGE_SESSION_KEY, data.session_id);
+        return data.session_id;
+      })();
+      if (!forceNew) {
+        pendingSessionPromise = fetchSession.finally(() => {
+          pendingSessionPromise = null;
+        });
+        return pendingSessionPromise;
+      }
+      return fetchSession;
     }
     return id;
   }
@@ -40,16 +57,29 @@
       .replace(/>/g, "&gt;");
   }
 
+  function formatInline(text) {
+    return escapeHtml(text)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\n/g, "<br>");
+  }
+
   function formatMessage(text) {
-    let html = escapeHtml(text);
-    html = html.replace(
-      /```(?:\w+)?\n?([\s\S]*?)```/g,
-      '<div class="code-block"><button type="button" class="copy-code-btn" title="Copy code">Copy</button><pre><code>$1</code></pre></div>'
-    );
-    html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
-    html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    html = html.replace(/\n/g, "<br>");
-    return html;
+    const codeBlockRe = /```(?:\w+)?\n?([\s\S]*?)```/g;
+    let out = "";
+    let lastIndex = 0;
+    let match;
+    while ((match = codeBlockRe.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        out += formatInline(text.slice(lastIndex, match.index));
+      }
+      out += `<div class="code-block"><button type="button" class="copy-code-btn" title="Copy code">Copy</button><pre><code>${escapeHtml(match[1])}</code></pre></div>`;
+      lastIndex = codeBlockRe.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      out += formatInline(text.slice(lastIndex));
+    }
+    return out;
   }
 
   const host = document.createElement("div");
@@ -125,13 +155,14 @@
         position: fixed;
         bottom: 96px;
         right: 24px;
-        z-index: 99999;
+        z-index: 100000;
         width: 400px;
         height: 560px;
         min-width: 280px;
         min-height: 320px;
         max-width: calc(100vw - 16px);
         max-height: calc(100vh - 16px);
+        max-height: calc(100dvh - 16px);
         background: var(--bg-panel);
         color: var(--text-main);
         border: 1px solid var(--border);
@@ -150,6 +181,7 @@
       .panel.expanded {
         width: min(760px, calc(100vw - 32px)) !important;
         height: min(82vh, calc(100vh - 32px)) !important;
+        height: min(82dvh, calc(100dvh - 32px)) !important;
       }
 
       @keyframes popIn {
@@ -273,6 +305,8 @@
         left: 0;
         min-width: 220px;
         max-width: min(290px, calc(100vw - 48px));
+        max-height: 180px;
+        overflow-y: auto;
         background: var(--bg-panel);
         border: 1px solid var(--border);
         border-radius: 10px;
@@ -492,7 +526,10 @@
           top: auto !important;
           bottom: 88px !important;
           width: calc(100vw - 24px) !important;
-          height: 70vh !important;
+          max-height: calc(100vh - 104px) !important;
+          max-height: calc(100dvh - 104px) !important;
+          height: min(70vh, calc(100vh - 104px)) !important;
+          height: min(70dvh, calc(100dvh - 104px)) !important;
         }
         .launcher {
           left: auto !important;
@@ -633,9 +670,27 @@
     // Ignore invalid stored size
   }
 
+  function clampPanelToViewport() {
+    if (window.innerWidth <= 480) return;
+    const rect = panel.getBoundingClientRect();
+    const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
+    const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+    const clampedLeft = clamp(rect.left, 8, maxLeft);
+    const clampedTop = clamp(rect.top, 8, maxTop);
+    if (clampedLeft !== rect.left || clampedTop !== rect.top) {
+      panel.style.right = "auto";
+      panel.style.bottom = "auto";
+      panel.style.left = `${clampedLeft}px`;
+      panel.style.top = `${clampedTop}px`;
+    }
+  }
+
   expandBtn.addEventListener("click", () => {
     const expanded = panel.classList.toggle("expanded");
     expandBtn.textContent = expanded ? "🗗" : "⛶";
+    if (expanded) {
+      clampPanelToViewport();
+    }
   });
 
   // 8-way resize from any edge or corner
@@ -655,7 +710,11 @@
 
   resizers.forEach((handle) => {
     handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
       e.preventDefault();
+      try {
+        handle.setPointerCapture(e.pointerId);
+      } catch {}
       resizeDir = handle.dataset.dir;
       panel.classList.remove("expanded");
       expandBtn.textContent = "⛶";
@@ -678,7 +737,11 @@
   let dragOffsetY = 0;
 
   header.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
     if (e.target.closest("button, select, option")) return;
+    try {
+      header.setPointerCapture(e.pointerId);
+    } catch {}
     isDragging = true;
     const rect = panel.getBoundingClientRect();
     dragOffsetX = e.clientX - rect.left;
@@ -712,6 +775,10 @@
   }
 
   launcher.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    try {
+      launcher.setPointerCapture(e.pointerId);
+    } catch {}
     isLauncherDragging = true;
     launcherMoved = false;
     const rect = launcher.getBoundingClientRect();
@@ -777,10 +844,6 @@
         launcher.style.bottom = "auto";
         launcher.style.left = `${nextX}px`;
         launcher.style.top = `${nextY}px`;
-        localStorage.setItem(
-          STORAGE_LAUNCHER_POS_KEY,
-          JSON.stringify({ left: Math.round(nextX), top: Math.round(nextY) })
-        );
         if (panel.classList.contains("open")) {
           positionPanelNearLauncher();
         }
@@ -816,10 +879,6 @@
       panel.style.height = `${newH}px`;
       panel.style.left = `${newLeft}px`;
       panel.style.top = `${newTop}px`;
-      localStorage.setItem(
-        STORAGE_SIZE_KEY,
-        JSON.stringify({ width: Math.round(newW), height: Math.round(newH) })
-      );
     } else if (isDragging) {
       const rect = panel.getBoundingClientRect();
       const maxX = window.innerWidth - rect.width - 8;
@@ -832,11 +891,28 @@
     }
   });
 
-  window.addEventListener("pointerup", () => {
+  function endPointerInteraction() {
+    if (resizeDir) {
+      const rect = panel.getBoundingClientRect();
+      localStorage.setItem(
+        STORAGE_SIZE_KEY,
+        JSON.stringify({ width: Math.round(rect.width), height: Math.round(rect.height) })
+      );
+    }
+    if (isLauncherDragging && launcherMoved) {
+      const rect = launcher.getBoundingClientRect();
+      localStorage.setItem(
+        STORAGE_LAUNCHER_POS_KEY,
+        JSON.stringify({ left: Math.round(rect.left), top: Math.round(rect.top) })
+      );
+    }
     resizeDir = null;
     isDragging = false;
     isLauncherDragging = false;
-  });
+  }
+
+  window.addEventListener("pointerup", endPointerInteraction);
+  window.addEventListener("pointercancel", endPointerInteraction);
 
   window.addEventListener("resize", () => {
     if (window.innerWidth <= 480) return;
@@ -907,6 +983,11 @@
     });
   }
 
+  function closeModelMenu() {
+    modelMenu.classList.remove("open");
+    modelBoxBtn.setAttribute("aria-expanded", "false");
+  }
+
   modelBoxBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     const isOpen = modelMenu.classList.toggle("open");
@@ -917,14 +998,19 @@
     const opt = e.target.closest(".model-option");
     if (!opt || opt.disabled) return;
     setActiveProvider(opt.dataset.provider);
-    modelMenu.classList.remove("open");
-    modelBoxBtn.setAttribute("aria-expanded", "false");
+    closeModelMenu();
   });
 
-  shadow.addEventListener("click", (e) => {
-    if (!modelPicker.contains(e.target)) {
-      modelMenu.classList.remove("open");
-      modelBoxBtn.setAttribute("aria-expanded", "false");
+  document.addEventListener("click", (e) => {
+    if (!e.composedPath().includes(modelPicker)) {
+      closeModelMenu();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && modelMenu.classList.contains("open")) {
+      closeModelMenu();
+      modelBoxBtn.focus();
     }
   });
 
@@ -947,13 +1033,21 @@
           ? p.label
           : p.provider === "ollama"
             ? `${p.label} (offline)`
-            : `${p.label} (no key)`;
+            : p.provider === "qwen" || p.provider === "deepseek"
+              ? `${p.label} (not pulled/no key)`
+              : `${p.label} (no key)`;
         btn.disabled = !p.configured;
         modelMenu.appendChild(btn);
       });
 
+      const storedProvider = localStorage.getItem(STORAGE_PROVIDER_KEY);
+      const isConfigured = (id) =>
+        Boolean(id && data.providers.some((p) => p.provider === id && p.configured));
+
       const preferred =
-        localStorage.getItem(STORAGE_PROVIDER_KEY) ||
+        (isConfigured(storedProvider) && storedProvider) ||
+        (isConfigured(data.default_provider) && data.default_provider) ||
+        data.providers.find((p) => p.configured)?.provider ||
         data.default_provider ||
         data.providers[0]?.provider;
       if (preferred) {
@@ -982,6 +1076,15 @@
     if (shouldOpen) {
       positionPanelNearLauncher();
       chatInput.focus();
+      if (!sessionId || !sessionId.includes(".")) {
+        ensureSessionId()
+          .then((id) => {
+            sessionId = id;
+          })
+          .catch(() => {
+            // Ignore background prefetch errors; submit will retry.
+          });
+      }
     }
   }
 
@@ -1024,7 +1127,7 @@
 
     try {
       if (!sessionId || !sessionId.includes(".")) {
-        sessionId = await ensureSessionId(true);
+        sessionId = await ensureSessionId(false);
       }
 
       let response = await fetch(`${API_BASE}/chat/stream`, {
@@ -1058,43 +1161,79 @@
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
+      let rafId = null;
+      let renderPending = false;
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
+      const renderBotBubble = () => {
+        rafId = null;
+        renderPending = false;
+        botBubble.innerHTML = formatMessage(accumulated || "...");
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      };
 
-        buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split("\n\n");
-        buffer = events.pop() || "";
+      const scheduleRender = () => {
+        if (renderPending) return;
+        renderPending = true;
+        rafId = requestAnimationFrame(renderBotBubble);
+      };
 
-        for (const evt of events) {
-          const line = evt
-            .split("\n")
-            .find((l) => l.startsWith("data: "));
-          if (!line) continue;
+      const processEvent = (evt) => {
+        const dataLines = evt
+          .split("\n")
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => (l.startsWith("data: ") ? l.slice(6) : l.slice(5)));
+        if (dataLines.length === 0) return;
 
-          const dataStr = line.slice(6).trim();
-          if (dataStr === "[DONE]") continue;
+        const dataStr = dataLines.join("\n").trim();
+        if (!dataStr || dataStr === "[DONE]") return;
 
-          try {
-            const parsed = JSON.parse(dataStr);
-            if (parsed.warning) {
-              botBubble.classList.add("warning");
-            }
-            if (parsed.error) {
-              accumulated += `\n[Error: ${parsed.error}]`;
-            } else if (parsed.token) {
-              accumulated += parsed.token;
-            }
-            botBubble.innerHTML = formatMessage(accumulated || "...");
-            messagesEl.scrollTop = messagesEl.scrollHeight;
-          } catch {
-            // Ignore malformed SSE chunks.
+        try {
+          const parsed = JSON.parse(dataStr);
+          if (parsed.warning) {
+            botBubble.classList.add("warning");
           }
+          if (parsed.error) {
+            accumulated += `\n[Error: ${parsed.error}]`;
+          } else if (parsed.token) {
+            accumulated += parsed.token;
+          }
+          scheduleRender();
+        } catch {
+          // Ignore malformed SSE chunks.
+        }
+      };
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) {
+            buffer += decoder.decode();
+          } else {
+            buffer += decoder.decode(value, { stream: true });
+          }
+
+          buffer = buffer.replace(/\r\n/g, "\n");
+          const events = buffer.split("\n\n");
+          buffer = done ? "" : (events.pop() || "");
+
+          for (const evt of events) {
+            if (evt.trim()) {
+              processEvent(evt);
+            }
+          }
+
+          if (done) break;
+        }
+      } finally {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
         }
       }
 
-      if (!accumulated) {
+      if (renderPending || accumulated) {
+        renderBotBubble();
+      } else {
         botBubble.innerHTML = formatMessage("No response received.");
       }
     } catch (err) {

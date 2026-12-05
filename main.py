@@ -23,6 +23,7 @@ from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
@@ -52,6 +53,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 _FALLBACK_SESSION_SECRET = secrets.token_hex(32)
+_warned_fallback_secret = False
+SESSION_TTL_SECONDS = 86400  # 24 hours
 
 _ABUSIVE_WORDS_PATTERN = re.compile(
     r"\b("
@@ -71,38 +74,71 @@ def contains_abusive_language(text: str) -> bool:
 
 def _get_session_secret() -> bytes:
     """Return the HMAC secret used to sign and verify session IDs."""
+    global _warned_fallback_secret
     configured = os.getenv("SESSION_SECRET", "").strip()
     if configured and configured != "change-me-to-a-long-random-secret":
         return configured.encode("utf-8")
+    if not _warned_fallback_secret:
+        logger.warning(
+            "SESSION_SECRET is not set or uses the default placeholder; "
+            "falling back to an ephemeral in-memory secret."
+        )
+        _warned_fallback_secret = True
     return _FALLBACK_SESSION_SECRET.encode("utf-8")
 
 
 def create_signed_session_id() -> str:
-    """Generate a random UUID token paired with an HMAC-SHA256 signature."""
+    """Generate a random token with an issued-at timestamp and HMAC-SHA256 signature."""
     raw_id = secrets.token_urlsafe(16)
-    sig = hmac.new(_get_session_secret(), raw_id.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{raw_id}.{sig}"
+    issued_at = str(int(time.time()))
+    payload = f"{raw_id}.{issued_at}"
+    sig = hmac.new(_get_session_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
 
 
-def verify_signed_session_id(session_id: str) -> bool:
-    """Verify that ``session_id`` was issued by this server."""
-    if "." not in session_id:
+def verify_signed_session_id(session_id: str, max_age: int = SESSION_TTL_SECONDS) -> bool:
+    """Verify that ``session_id`` was issued by this server and has not expired."""
+    parts = session_id.split(".")
+    if len(parts) != 3:
         return False
-    raw_id, provided_sig = session_id.rsplit(".", 1)
-    if not raw_id or not provided_sig:
+    raw_id, issued_at_str, provided_sig = parts
+    if not raw_id or not issued_at_str or not provided_sig:
         return False
+    try:
+        issued_at = int(issued_at_str)
+    except ValueError:
+        return False
+    now = int(time.time())
+    if now - issued_at > max_age or issued_at > now + 60:
+        return False
+    payload = f"{raw_id}.{issued_at_str}"
     expected_sig = hmac.new(
-        _get_session_secret(), raw_id.encode("utf-8"), hashlib.sha256
+        _get_session_secret(), payload.encode("utf-8"), hashlib.sha256
     ).hexdigest()
     return hmac.compare_digest(provided_sig, expected_sig)
 
 
 def _get_cors_origins() -> list[str]:
-    """Parse allowed CORS origins from ``CORS_ORIGINS`` env var."""
+    """Parse and validate allowed CORS origins from ``CORS_ORIGINS`` env var."""
     raw = os.getenv(
         "CORS_ORIGINS", "http://127.0.0.1:8000,http://localhost:8000"
     ).strip()
-    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    origins: list[str] = []
+    for entry in raw.split(","):
+        origin = entry.strip()
+        if not origin:
+            continue
+        if origin == "*":
+            logger.warning("Ignoring wildcard '*' in CORS_ORIGINS.")
+            continue
+        parsed = urlparse(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            logger.warning(
+                "Ignoring invalid CORS origin '%s' (must use http or https scheme).",
+                origin,
+            )
+            continue
+        origins.append(origin)
     return origins or ["http://127.0.0.1:8000"]
 
 
@@ -134,8 +170,10 @@ class RateLimiter:
             for ip in stale:
                 del self._hits[ip]
             if len(self._hits) >= self._max_clients:
-                oldest_ip = next(iter(self._hits))
-                del self._hits[oldest_ip]
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded. Too many active clients, please wait a moment.",
+                )
 
         bucket = self._hits[client_ip]
         while bucket and now - bucket[0] > self._window:
@@ -165,7 +203,10 @@ class ChatRequest(BaseModel):
     )
     provider: Provider | None = Field(
         default=None,
-        description="LLM provider to use ('nvidia' or 'gemini'). Defaults to DEFAULT_PROVIDER.",
+        description=(
+            "LLM provider to use ('nvidia', 'gemini', 'kimi', 'qwen', 'deepseek', or 'ollama'). "
+            "Defaults to DEFAULT_PROVIDER."
+        ),
     )
     model: str | None = Field(
         default=None,
@@ -180,16 +221,28 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.checkpointer = create_checkpointer()
     app.state.agents = {}
     app.state.rate_limiter = RateLimiter()
+    default_provider = get_default_provider()
+    try:
+        _get_or_build_agent(app, default_provider, None)
+    except Exception as exc:
+        logger.warning(
+            "Skipped pre-warming default agent (%s): %s",
+            default_provider,
+            exc,
+        )
     logger.info(
         "Coding Club Agentic RAG server ready (default provider: %s).",
-        get_default_provider(),
+        default_provider,
     )
     yield
 
 
 app = FastAPI(
     title="CodeSphere Assistant",
-    description="FastAPI + LangGraph + NVIDIA NIM & Google Gemini streaming assistant.",
+    description=(
+        "FastAPI + LangGraph streaming assistant supporting NVIDIA NIM (Nemotron & Kimi), "
+        "Google Gemini, Qwen, DeepSeek, and Ollama (Local)."
+    ),
     version="1.2.0",
     lifespan=lifespan,
 )
@@ -260,13 +313,19 @@ async def _event_stream(
 
             token = _extract_text(getattr(chunk, "content", ""))
             if token:
-                payload = json.dumps({"token": token})
+                payload = json.dumps({"token": token}, separators=(",", ":"))
                 yield f"data: {payload}\n\n"
-    except Exception:
+    except Exception as exc:
         logger.exception("Error during agent streaming for session.")
-        error_payload = json.dumps(
-            {"error": "An internal error occurred while generating a response."}
-        )
+        err_str = str(exc)
+        if "503" in err_str or "Overloaded" in err_str or "429" in err_str:
+            client_msg = (
+                "The selected model is currently busy/overloaded on the provider's server. "
+                "Please try again in a moment or switch to another model."
+            )
+        else:
+            client_msg = "An internal error occurred while generating a response."
+        error_payload = json.dumps({"error": client_msg}, separators=(",", ":"))
         yield f"data: {error_payload}\n\n"
     finally:
         yield "data: [DONE]\n\n"
@@ -280,7 +339,11 @@ async def serve_demo_page() -> FileResponse:
         raise HTTPException(status_code=404, detail="Demo page not found.")
     return FileResponse(
         str(index_path),
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "SAMEORIGIN",
+        },
     )
 
 
