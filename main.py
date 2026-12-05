@@ -1,0 +1,377 @@
+"""FastAPI server for the Coding Club Agentic RAG Assistant.
+
+Exposes:
+- ``GET /``: Serves the demo page with the floatable bot widget.
+- ``GET /health``: Health check endpoint.
+- ``GET /models``: Lists available LLM providers and allowed models.
+- ``POST /session``: Issues a server-signed ``session_id`` token.
+- ``POST /chat/stream``: Streams agent responses over Server-Sent Events
+  (``text/event-stream``) using LangGraph's ``astream_events(..., version="v2")``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import time
+from collections import defaultdict, deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from langchain_core.messages import HumanMessage
+from langgraph.graph.state import CompiledStateGraph
+from pydantic import BaseModel, Field
+
+from agent import (
+    ALLOWED_MODELS,
+    PROVIDER_CONFIGS,
+    Provider,
+    build_agent,
+    create_checkpointer,
+    get_default_provider,
+    is_provider_configured,
+)
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+_FALLBACK_SESSION_SECRET = secrets.token_hex(32)
+
+_ABUSIVE_WORDS_PATTERN = re.compile(
+    r"\b("
+    r"fuck(?:ing|ed|er|s)?|shit(?:ty|s)?|bitch(?:es)?|asshole(?:s)?|"
+    r"bastard(?:s)?|dick(?:head|s)?|cunt(?:s)?|slut(?:s)?|whore(?:s)?|"
+    r"motherfucker(?:s)?|bullshit|dumbass|jackass|moron(?:s)?|idiot(?:s)?|"
+    r"retard(?:ed|s)?|stfu|gtfo|kys"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def contains_abusive_language(text: str) -> bool:
+    """Return True if ``text`` contains abusive or offensive language."""
+    return bool(_ABUSIVE_WORDS_PATTERN.search(text))
+
+
+def _get_session_secret() -> bytes:
+    """Return the HMAC secret used to sign and verify session IDs."""
+    configured = os.getenv("SESSION_SECRET", "").strip()
+    if configured and configured != "change-me-to-a-long-random-secret":
+        return configured.encode("utf-8")
+    return _FALLBACK_SESSION_SECRET.encode("utf-8")
+
+
+def create_signed_session_id() -> str:
+    """Generate a random UUID token paired with an HMAC-SHA256 signature."""
+    raw_id = secrets.token_urlsafe(16)
+    sig = hmac.new(_get_session_secret(), raw_id.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{raw_id}.{sig}"
+
+
+def verify_signed_session_id(session_id: str) -> bool:
+    """Verify that ``session_id`` was issued by this server."""
+    if "." not in session_id:
+        return False
+    raw_id, provided_sig = session_id.rsplit(".", 1)
+    if not raw_id or not provided_sig:
+        return False
+    expected_sig = hmac.new(
+        _get_session_secret(), raw_id.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(provided_sig, expected_sig)
+
+
+def _get_cors_origins() -> list[str]:
+    """Parse allowed CORS origins from ``CORS_ORIGINS`` env var."""
+    raw = os.getenv(
+        "CORS_ORIGINS", "http://127.0.0.1:8000,http://localhost:8000"
+    ).strip()
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or ["http://127.0.0.1:8000"]
+
+
+def _get_rate_limit() -> int:
+    """Return max requests per minute per IP from ``RATE_LIMIT_PER_MINUTE``."""
+    try:
+        limit = int(os.getenv("RATE_LIMIT_PER_MINUTE", "20"))
+        return max(1, limit)
+    except ValueError:
+        return 20
+
+
+class RateLimiter:
+    """In-memory sliding-window rate limiter keyed by client IP with bounded size."""
+
+    def __init__(self, window_seconds: int = 60, max_clients: int = 5000) -> None:
+        self._window = window_seconds
+        self._max_clients = max_clients
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, client_ip: str, limit: int) -> None:
+        """Raise HTTP 429 if ``client_ip`` exceeds ``limit`` requests in window."""
+        now = time.monotonic()
+        if len(self._hits) >= self._max_clients and client_ip not in self._hits:
+            stale = [
+                ip for ip, q in self._hits.items()
+                if not q or now - q[-1] > self._window
+            ]
+            for ip in stale:
+                del self._hits[ip]
+            if len(self._hits) >= self._max_clients:
+                oldest_ip = next(iter(self._hits))
+                del self._hits[oldest_ip]
+
+        bucket = self._hits[client_ip]
+        while bucket and now - bucket[0] > self._window:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded. Please wait a moment before sending more messages.",
+            )
+        bucket.append(now)
+
+
+class ChatRequest(BaseModel):
+    """Request payload for the streaming chat endpoint."""
+
+    message: str = Field(
+        ...,
+        min_length=1,
+        max_length=2000,
+        description="User message to send to the assistant (max 2000 characters).",
+    )
+    session_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="Server-issued signed session identifier from POST /session.",
+    )
+    provider: Provider | None = Field(
+        default=None,
+        description="LLM provider to use ('nvidia' or 'gemini'). Defaults to DEFAULT_PROVIDER.",
+    )
+    model: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Optional allowlisted model ID override.",
+    )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Initialize shared checkpointer, agent cache, and rate limiter on startup."""
+    app.state.checkpointer = create_checkpointer()
+    app.state.agents = {}
+    app.state.rate_limiter = RateLimiter()
+    logger.info(
+        "Coding Club Agentic RAG server ready (default provider: %s).",
+        get_default_provider(),
+    )
+    yield
+
+
+app = FastAPI(
+    title="CodeSphere Assistant",
+    description="FastAPI + LangGraph + NVIDIA NIM & Google Gemini streaming assistant.",
+    version="1.2.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_get_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+def _get_or_build_agent(
+    app_instance: FastAPI,
+    provider: Provider,
+    model: str | None,
+) -> CompiledStateGraph:
+    """Return a cached compiled agent for ``(provider, model)`` sharing memory."""
+    cache_key = (provider, model)
+    agents: dict[tuple[Provider, str | None], CompiledStateGraph] = app_instance.state.agents
+    if cache_key not in agents:
+        agents[cache_key] = build_agent(
+            checkpointer=app_instance.state.checkpointer,
+            provider=provider,
+            model=model,
+        )
+        logger.info("Compiled agent graph for provider='%s', model='%s'.", provider, model or "default")
+    return agents[cache_key]
+
+
+def _extract_text(content: object) -> str:
+    """Extract plain text from a LangChain message chunk content field."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "".join(parts)
+    return ""
+
+
+async def _event_stream(
+    agent: CompiledStateGraph,
+    message: str,
+    session_id: str,
+) -> AsyncIterator[str]:
+    """Stream LLM tokens as Server-Sent Events and terminate with [DONE]."""
+    config = {"configurable": {"thread_id": session_id}}
+    inputs = {"messages": [HumanMessage(content=message)]}
+
+    try:
+        async for event in agent.astream_events(inputs, config=config, version="v2"):
+            if event.get("event") != "on_chat_model_stream":
+                continue
+
+            chunk = event.get("data", {}).get("chunk")
+            if chunk is None:
+                continue
+
+            token = _extract_text(getattr(chunk, "content", ""))
+            if token:
+                payload = json.dumps({"token": token})
+                yield f"data: {payload}\n\n"
+    except Exception:
+        logger.exception("Error during agent streaming for session.")
+        error_payload = json.dumps(
+            {"error": "An internal error occurred while generating a response."}
+        )
+        yield f"data: {error_payload}\n\n"
+    finally:
+        yield "data: [DONE]\n\n"
+
+
+@app.get("/", include_in_schema=False)
+async def serve_demo_page() -> FileResponse:
+    """Serve the demo page showcasing the floatable coding club bot widget."""
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="Demo page not found.")
+    return FileResponse(
+        str(index_path),
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
+@app.get("/health")
+async def health_check() -> dict[str, str]:
+    """Return service health status."""
+    return {"status": "ok"}
+
+
+@app.post("/session")
+async def create_session(raw_request: Request) -> dict[str, str]:
+    """Issue a new server-signed session_id for chat continuity."""
+    client_ip = raw_request.client.host if raw_request.client else "unknown"
+    app.state.rate_limiter.check(f"session:{client_ip}", _get_rate_limit() * 2)
+    return {"session_id": create_signed_session_id()}
+
+
+@app.get("/models")
+async def list_models() -> dict[str, object]:
+    """List available LLM providers and their configuration status."""
+    providers = [
+        {
+            "provider": name,
+            "label": cfg["label"],
+            "default_model": cfg["default_model"],
+            "allowed_models": sorted(ALLOWED_MODELS[name]),
+            "configured": is_provider_configured(name),
+        }
+        for name, cfg in PROVIDER_CONFIGS.items()
+    ]
+    return {
+        "default_provider": get_default_provider(),
+        "providers": providers,
+    }
+
+
+@app.post("/chat/stream")
+async def chat_stream(request: ChatRequest, raw_request: Request) -> StreamingResponse:
+    """Stream assistant tokens over Server-Sent Events (SSE)."""
+    client_ip = raw_request.client.host if raw_request.client else "unknown"
+    app.state.rate_limiter.check(client_ip, _get_rate_limit())
+
+    if not verify_signed_session_id(request.session_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid or expired session_id. Request a new one from POST /session.",
+        )
+
+    provider: Provider = request.provider or get_default_provider()
+    if not is_provider_configured(provider):
+        raise HTTPException(
+            status_code=500,
+            detail=f"Provider '{provider}' is not configured on the server.",
+        )
+
+    if request.model is not None and request.model not in ALLOWED_MODELS[provider]:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Model '{request.model}' is not allowed for provider '{provider}'.",
+        )
+
+    message = request.message.strip()
+    if not message:
+        raise HTTPException(status_code=422, detail="Message cannot be empty.")
+
+    if contains_abusive_language(message):
+        async def _warning_stream() -> AsyncIterator[str]:
+            payload = json.dumps({
+                "warning": True,
+                "token": "⚠️ Please keep the chat respectful. Abusive or offensive language is not allowed in CodeSphere Assistant.",
+            })
+            yield f"data: {payload}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            _warning_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    agent = _get_or_build_agent(app, provider=provider, model=request.model)
+    return StreamingResponse(
+        _event_stream(agent=agent, message=message, session_id=request.session_id),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
