@@ -301,6 +301,39 @@ async def _event_stream(
     """Stream LLM tokens as Server-Sent Events and terminate with [DONE]."""
     config = {"configurable": {"thread_id": session_id}}
     inputs = {"messages": [HumanMessage(content=message)]}
+    in_think = False
+    pending = ""
+    emitted_any = False
+
+    def _clean_chunk(text: str) -> str:
+        nonlocal in_think, pending
+        buf = pending + text
+        pending = ""
+        out: list[str] = []
+        while buf:
+            if in_think:
+                end_idx = buf.find("</think>")
+                if end_idx == -1:
+                    if len(buf) > 8:
+                        pending = buf[-8:]
+                    return "".join(out)
+                buf = buf[end_idx + 8 :]
+                in_think = False
+            else:
+                start_idx = buf.find("<think>")
+                if start_idx == -1:
+                    # Hold back potential partial "<think>" suffix at end of chunk
+                    lt_idx = buf.rfind("<")
+                    if lt_idx != -1 and "<think>".startswith(buf[lt_idx:]):
+                        out.append(buf[:lt_idx])
+                        pending = buf[lt_idx:]
+                    else:
+                        out.append(buf)
+                    break
+                out.append(buf[:start_idx])
+                buf = buf[start_idx + 7 :]
+                in_think = True
+        return "".join(out)
 
     try:
         async for event in agent.astream_events(inputs, config=config, version="v2"):
@@ -311,9 +344,22 @@ async def _event_stream(
             if chunk is None:
                 continue
 
-            token = _extract_text(getattr(chunk, "content", ""))
+            raw_token = _extract_text(getattr(chunk, "content", ""))
+            if not raw_token:
+                continue
+
+            token = _clean_chunk(raw_token)
+            if not emitted_any:
+                token = token.lstrip("\r\n")
             if token:
+                emitted_any = True
                 payload = json.dumps({"token": token}, separators=(",", ":"))
+                yield f"data: {payload}\n\n"
+
+        if pending and not in_think:
+            tail = pending if emitted_any else pending.lstrip("\r\n")
+            if tail:
+                payload = json.dumps({"token": tail}, separators=(",", ":"))
                 yield f"data: {payload}\n\n"
     except Exception as exc:
         logger.exception("Error during agent streaming for session.")

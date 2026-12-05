@@ -301,12 +301,15 @@ def create_chat_model(
             local_match = _find_ollama_model(provider)
             if local_match is not None:
                 base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip()
-                return ChatOllama(
-                    model=local_match,
-                    base_url=base_url,
-                    temperature=LLM_TEMPERATURE,
-                    num_predict=LLM_MAX_TOKENS,
-                )
+                ollama_kwargs: dict[str, Any] = {
+                    "model": local_match,
+                    "base_url": base_url,
+                    "temperature": LLM_TEMPERATURE,
+                    "num_predict": LLM_MAX_TOKENS,
+                }
+                if provider == "deepseek":
+                    ollama_kwargs["reasoning"] = False
+                return ChatOllama(**ollama_kwargs)
             if _has_openrouter_key():
                 return ChatOpenAI(
                     model=or_default,
