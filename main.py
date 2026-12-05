@@ -72,19 +72,47 @@ def contains_abusive_language(text: str) -> bool:
     return bool(_ABUSIVE_WORDS_PATTERN.search(text))
 
 
+def _persist_session_secret_to_env(secret: str, env_path: Path | None = None) -> bool:
+    """Persist a generated SESSION_SECRET to ``.env`` if the file is writable."""
+    target = env_path or (Path(__file__).resolve().parent / ".env")
+    if not target.exists():
+        return False
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+        updated = False
+        new_lines: list[str] = []
+        for line in lines:
+            if line.strip().startswith("SESSION_SECRET="):
+                new_lines.append(f"SESSION_SECRET={secret}")
+                updated = True
+            else:
+                new_lines.append(line)
+        if not updated:
+            new_lines.append(f"SESSION_SECRET={secret}")
+        target.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
 def _get_session_secret() -> bytes:
-    """Return the HMAC secret used to sign and verify session IDs."""
+    """Return the HMAC secret from env, auto-generating and saving to .env if missing."""
     global _warned_fallback_secret
     configured = os.getenv("SESSION_SECRET", "").strip()
     if configured and configured != "change-me-to-a-long-random-secret":
         return configured.encode("utf-8")
-    if not _warned_fallback_secret:
+
+    generated = secrets.token_hex(32)
+    os.environ["SESSION_SECRET"] = generated
+    if _persist_session_secret_to_env(generated):
+        logger.info("Generated a new SESSION_SECRET and saved it to .env.")
+    elif not _warned_fallback_secret:
         logger.warning(
             "SESSION_SECRET is not set or uses the default placeholder; "
-            "falling back to an ephemeral in-memory secret."
+            "generated an ephemeral in-memory secret."
         )
         _warned_fallback_secret = True
-    return _FALLBACK_SESSION_SECRET.encode("utf-8")
+    return generated.encode("utf-8")
 
 
 def create_signed_session_id() -> str:
